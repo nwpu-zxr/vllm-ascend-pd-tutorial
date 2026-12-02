@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>vLLM Ascend · PD 分离入门</title>
+  <meta name="description" content="从 vLLM Scheduler 到 Mooncake KV 传输：跟踪一个 PD 分离请求的交互式源码教程。">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="kv-transfer.css">
+  <link rel="stylesheet" href="tp-transfer.css">
+  <link rel="stylesheet" href="cp-transfer.css">
+</head>
+<body>
+<a class="skip" href="#content">跳到正文</a>
+<header class="topbar">
+  <a class="brand" href="#intro"><span class="brand-mark">VA</span><span>vLLM Ascend <b>技术入门</b></span></a>
+  <nav id="stage-nav" aria-label="章节导航"></nav>
+  <button class="quiet" id="toc-open" aria-label="打开课程目录">课程目录</button>
+</header>
+<main id="content" tabindex="-1">
+
+<section class="slide" id="intro" data-title="入门概览" data-stage="开始">
+  <div class="hero">
+    <div class="hero-copy"><p class="eyebrow">PREFILL / DECODE DISAGGREGATION</p>
+      <h1>把一次请求<br>从 <em>P</em> 交到 <em>D</em></h1>
+      <p class="lead">沿着 Scheduler、KV Cache 和 Connector，<br class="desktop">理解 vLLM Ascend PD 分离的完整过程。</p>
+      <div class="hero-actions"><button class="primary" data-go="why">基础概念</button><button class="secondary" data-go="journey">总体流程</button><button class="secondary" data-go="ascend">进阶专题</button></div>
+      <div class="scope"><span>基础 · 总体流程 · 进阶专题</span><span>1P1D · GQA · 对称 TP</span><span>Mooncake V2 Pull</span></div>
+    </div>
+    <div class="hero-diagram" aria-label="请求经 Proxy 发往 P 和 D；KV 从 P 传到 D">
+      <div class="diagram-caption">一次请求，两种工作负载</div>
+      <div class="proxy-node"><span class="node-icon">⇄</span><strong>Proxy</strong><small>拆分请求 · 传递元数据</small></div>
+      <svg class="hero-wires" viewBox="0 0 480 95" aria-hidden="true"><path d="M240 0 V25 H115 V88 M240 25 H365 V88" fill="none" stroke="#a7bbd0" stroke-width="2"/><circle cx="115" cy="88" r="4" fill="#2470d8"/><circle cx="365" cy="88" r="4" fill="#078575"/></svg>
+      <div class="pd-pair"><div class="role-node p"><span class="role-letter">P</span><strong>Prefill</strong><small>计算 prompt 的 KV</small><div class="tiny-blocks"><i></i><i></i><i></i><i></i></div></div><div class="role-node d"><span class="role-letter">D</span><strong>Decode</strong><small>接收 KV · 继续生成</small><div class="tiny-tokens"><i>t₁</i><i>t₂</i><i>t₃</i></div></div></div>
+      <div class="data-wire"><span>KV 数据 P → D</span><div></div><small>D 发起 READ</small></div>
+      <p class="diagram-foot">两套 Scheduler，各自管理请求与本地 block。</p>
+    </div>
+  </div>
+  
+</section>
+
+<section class="slide" id="why" data-title="为什么分离" data-stage="基础概念" hidden>
+  <p class="eyebrow">MOTIVATION</p><h2>为什么要把 Prefill 与 Decode 分开？</h2><p class="subtitle">长 prompt 需要尽快完成计算，流式生成需要稳定的 token 间隔。PD 用独立的资源与队列，让这两类目标可以分别优化。</p>
+  <div class="two-col">
+    <article class="panel"><span class="label">混部示意</span><h3>长 Prefill 可能拉长正在生成的 token 间隔</h3><div class="timing-row"><span>NPU</span><div class="time-track"><i class="decode">D</i><i class="decode">D</i><i class="prefill wide">Prefill</i><i class="decode">D</i><i class="decode">D</i></div></div><p>Prefill 一次处理较多输入 token，通常更偏计算密集；Decode 每个活跃请求每步通常只推进一个 token，常受权重与 KV 访存带宽约束。实际瓶颈还取决于模型、batch、上下文长度和通信。</p><p>同一执行资源上插入较大的 Prefill 工作，会让已有 Decode 等待。Chunked Prefill 能拆小工作量、缓解干扰，但需要权衡 chunk 大小与调度效率。</p></article>
+    <article class="panel"><span class="label">PD 分离示意</span><h3>P 处理输入，D 持续生成</h3><div class="timing-row"><span>P</span><div class="time-track"><i class="prefill wide">Prefill</i><i class="transfer">KV</i></div></div><div class="timing-row"><span>D</span><div class="time-track"><i class="decode">D</i><i class="decode">D</i><i class="decode">D</i><i class="decode">D</i><i class="decode">D</i></div></div><p>P 可围绕输入处理效率调整批次与并行度；D 可围绕 token 间隔和活跃请求的 KV 容量调参。独立设备上的 D 不必因 P 的长计算而让出执行时间。</p><p>图中 D 正在服务其他请求；新请求仍要等自身 KV 就绪才能继续。共享网络等资源仍可能带来干扰，独立队列也不保证没有排队。</p></article>
+  </div>
+  <div class="metrics"><div><b>TTFT</b><span>从发出请求到收到首 token，包含排队与服务开销。</span></div><div><b>TPOT / ITL</b><span>首 token 后的平均每 token 耗时 / 相邻 token 间隔；平均值可能掩盖尾部停顿。</span></div><div><b>Goodput</b><span>单位时间内同时满足首 token 与生成延迟目标的请求数。</span></div></div>
+  <aside class="note">PD 不保证总 tokens/s 提升。应在相同总卡数、请求分布与延迟目标下，比较达标吞吐及尾延迟。<a href="https://docs.vllm.ai/en/latest/features/disagg_prefill/" target="_blank" rel="noopener">vLLM 动机说明</a> · <a href="https://arxiv.org/abs/2401.09670" target="_blank" rel="noopener">DistServe 的 Goodput 定义</a></aside>
+</section>
+
+<section class="slide" id="pd-tradeoffs" data-title="收益、代价与适用场景" data-stage="基础概念" hidden>
+  <p class="eyebrow">BENEFITS / COSTS</p><h2>用传输与资源管理成本，换取阶段隔离</h2><p class="subtitle">收益来自减少干扰和更合适的配置；损失来自状态搬运、资源切分，以及更长的请求链路。</p>
+  <div class="two-col">
+    <article class="panel"><span class="label">可能获得什么</span><h3>更稳定的生成，更独立的容量规划</h3><ul><li><b>改善尾部 ITL：</b>长输入集中到达时，减少它们对正在生成请求的计算干扰。</li><li><b>分别调优：</b>P 优化 prompt 处理，D 优化生成间隔；不必用同一套并行与批次配置折中。</li><li><b>按瓶颈配卡：</b>输入压力增长时增加 P 容量，长输出占用增长时增加 D 容量；有机会在相同延迟目标下服务更多请求。</li></ul><p>最终吞吐仍受 P、D 和网络中的瓶颈限制。</p></article>
+    <article class="panel"><span class="label">必须付出什么</span><h3>传 KV、暂存 KV，并维护两端状态</h3><ul><li><b>网络与交接延迟：</b>KV 字节量越大、有效带宽越低，交接越慢；拥塞还会放大尾延迟。</li><li><b>显存与容量：</b>两阶段都需模型权重；交接期间 P 保留源 KV，D 已分配目标 KV。总显存开销取决于两端实例数、权重副本和在途 KV 数量。</li><li><b>资源闲置与复杂度：</b>P/D 配比失衡可能一侧排队、一侧空闲；还需路由、完成通知、超时及块回收。混部原有的计算/访存互补机会也可能减少。</li></ul></article>
+  </div>
+  <div class="panel pd-estimate"><span class="label">估算新增开销 · 假设算例</span><h3>512 MiB ÷ 25 GiB/s ≈ 20 ms</h3><p>若一次交接实际搬运 512 MiB，瓶颈路径有效带宽为 25 GiB/s，单算数据搬运约需 20 ms；还没计入排队、握手和完成反馈。这里用实际传输字节与有效带宽，不是网卡标称速率；并行、复制与 Layerwise 重叠会改变关键路径。</p><p>这 20 ms 不是固定的 TTFT 增量：若 Proxy 等 D 输出才回首 token，交接位于首 token 路径；若先转发 P 的首 token，则可能体现在首、次 token 的间隔。</p></div>
+  <div class="two-col"><article class="panel"><h3>更值得评估 PD</h3><p>长短输入混合、输入突发明显，且流式生成有严格尾延迟要求；或输入/输出比例使两阶段需要不同的实例数与并行配置，同时有足够的传输带宽。</p></article><article class="panel"><h3>先比较混部基线</h3><p>低并发、短输入短输出、卡数很少，或只关注宽松延迟下的总吞吐；此时传输成本与资源闲置可能占主导。先调好混部的 Chunked Prefill 和批处理，再在同等资源下比较。</p></article></div>
+  <aside class="note">阶段特征与状态传输分析见 <a href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noopener">Splitwise</a>。实际收益需结合输入/输出长度分布、并发、TTFT 和 ITL 评估。</aside>
+</section>
+
+<section class="slide" id="pd-capabilities" data-title="PD 打开的能力与边界" data-stage="基础概念" hidden>
+  <p class="eyebrow">DECOUPLED CAPABILITIES</p><h2>PD 分离支持哪些阶段协作能力？</h2><p class="subtitle">独立的 P/D 实例可以采用不同拓扑、资源配比和传输策略，并通过 KV 交接共同完成一个请求。</p>
+  <div class="two-col">
+    <article class="panel"><span class="label">非对称并行</span><h3>同一请求，P 与 D 使用不同拓扑</h3><p>例如 P TP2、D TP4，或两端采用不同 DCP 分片。两阶段按各自瓶颈配置资源，通过 connector 按逻辑 head / token 重新匹配 KV 所有者与目标地址。</p><p>跨拓扑交接要求 connector 支持相应的模型、缓存布局与分片映射。</p><div class="control-row"><button class="secondary" data-go="tp-heads">TP 不对等</button><button class="secondary" data-go="cp-pull">DCP 块配对</button></div></article>
+    <article class="panel"><span class="label">独立资源池</span><h3>N 个 P 与 M 个 D，按阶段扩缩容和路由</h3><p>一组 P 可向多组 D 交接请求，D 也可接收不同 P 的结果。输入队列变长时调整 P，活跃生成与 KV 占用变大时调整 D，不必成对增加完整混部副本。</p><p>连接器负责交接；自动扩缩容、负载选择和缩容时的请求排空由上层控制器实现。</p></article>
+    <article class="panel"><span class="label">计算与传输重叠</span><h3>Layerwise：P 算后续层时发送已完成层</h3><p>跨 P/D 的 KV 交接可以逐层启动，尝试隐藏部分传输时间；它需要对应的 Push 路径与完成协议，不是普通整请求 Pull 的默认行为。</p><p>该 Push 流程在请求接收完成后才恢复 D 的调度。</p><button class="secondary" data-go="layerwise">查看逐层流程</button></article>
+    <article class="panel"><span class="label">异构硬件 · 需后端支持</span><h3>为 P 与 D 选择不同类型的硬件</h3><p>阶段分离允许按计算、带宽、容量与成本选择不同资源。Splitwise 探讨了异构机器部署；但跨硬件还要求缓存表示、传输和数值行为兼容。</p><p>Ascend 跨硬件型号部署需核对所选版本的支持范围。<a href="https://docs.vllm.ai/projects/ascend/en/main/developer_guide/Design_Documents/disaggregated_prefill.html" target="_blank" rel="noopener">Ascend PD 设计与限制</a> · <a href="https://arxiv.org/abs/2311.18677" target="_blank" rel="noopener">Splitwise</a></p></article>
+  </div>
+  <aside class="note"><b>可组合的通用优化：</b>Prefix Cache、Chunked Prefill、MTP / 投机解码、图模式与量化都可以在混部中使用。与 PD 组合时，还需满足缓存传输、状态恢复和后端支持条件。</aside>
+</section>
+
+<section class="slide" id="architecture" data-title="系统分工" data-stage="基础概念" hidden>
+  <p class="eyebrow">CONTROL PLANE / DATA PLANE</p><h2>Scheduler 决定执行，Worker 计算与传输</h2><p class="subtitle">Proxy 路由请求；每个引擎的 Scheduler 决定本步工作；Worker 运行模型并执行 KV 传输。</p>
+  <div class="architecture"><div class="arch-proxy"><b>Proxy</b><span>发 P 请求 · 接收转移参数 · 发 D 请求 · 返回结果</span></div><div class="arch-engines">
+    <article class="engine p"><h3>P Engine</h3><div><strong>Scheduler / EngineCore</strong><p>token 预算、block 分配、请求结束与延迟释放</p></div><div><strong>Connector Scheduler</strong><p>管理传输元数据与 producer KV 生命周期</p></div><div><strong>Worker + Connector Worker</strong><p>模型前向生成 KV；注册可供远端读取的内存</p></div></article>
+    <article class="engine d"><h3>D Engine</h3><div><strong>Scheduler / EngineCore</strong><p>匹配外部前缀、分配目标块、阻塞与恢复调度</p></div><div><strong>Connector Scheduler</strong><p>构造接收任务；消费传输完成反馈</p></div><div><strong>Worker + Transfer Engine</strong><p>向 P 发起读取；将 KV 写入 D 的本地缓存</p></div></article>
+  </div><div class="arch-transfer"><b>KV 数据流：P HBM → D HBM</b><span>Pull 中，Proxy 传递请求与元数据，D 通过传输引擎直接读取 P 的 KV。</span></div></div>
+  <aside class="note">P/D 是独立推理实例，每个实例可包含多个 Worker rank。</aside>
+</section>
+
+<section class="slide" id="scheduler" data-title="Scheduler 调度" data-stage="基础概念" hidden>
+  <div class="section-heading"><div><p class="eyebrow">ONE SCHEDULING LOOP</p><h2>Scheduler 调度的是待计算的 token</h2></div><button class="code-button" data-code="budget">查看核心源码</button></div>
+  <p class="subtitle">vLLM V1 通过同一个调度循环处理 Prefill 和 Decode，跟踪每个请求已计算和待计算的 token。</p>
+  <div class="formula"><span>本步待计算量</span><b>目标 token 数 − num_computed_tokens</b><span>再受 token 预算、缓存容量及其他约束限制</span></div>
+  <div class="scheduler-layout"><div class="panel"><div class="panel-heading"><h3>Token 预算分配</h3><label>每步预算 <select id="budget"><option value="2">2 tokens</option><option value="4" selected>4 tokens</option><option value="8">8 tokens</option></select></label></div>
+    <div class="table-scroll"><table class="request-table"><thead><tr><th>请求</th><th>状态</th><th>已计算 / 目标</th><th>本轮分配</th></tr></thead><tbody id="requests"></tbody></table></div>
+    <div class="control-row"><button class="primary" id="schedule-step">运行一步</button><button class="secondary" id="receive-kv">报告 R3 接收完成</button><button class="quiet" id="schedule-reset">重置</button></div><p class="live-result" id="schedule-result" aria-live="polite"></p>
+  </div><aside class="panel explanation"><h3>三个请求的调度条件</h3><ol><li>R1 已在 Decode，每步通常只需要处理一个新 token。</li><li>R2 的长 prompt 可以按预算分多轮完成；当前输入尚未全部计算完成时，不会采样下一个 token。</li><li>R3 等待 KV 时不参与前向计算；报告接收完成后，仍需下一轮调度。</li></ol><button class="code-button" data-code="wait">为什么计数更新了还不能运行？</button></aside></div>
+  <aside class="note">本例 block 充足、固定请求顺序，关闭投机解码与抢占。R3 完整命中 prompt KV，接收完成后重算最后一个 prompt token。</aside>
+</section>
+
+<section class="slide" id="journey" data-title="总体：完整请求旅程" data-stage="总体流程" hidden>
+  <div class="section-heading"><div><p class="eyebrow">FOLLOW ONE REQUEST</p><h2>从 P 的 Prefill，到 D 的下一步</h2></div><span class="chip">主线：V2 Pull · 无本地命中</span></div>
+  <p class="subtitle">P 计算并保留 KV；D 分配目标块并接收，完成后恢复调度。</p>
+  <div class="journey-layout"><div class="journey-canvas"><p class="scroll-hint">左右滑动查看完整泳道</p><div class="swimlane-scroll" tabindex="0" role="region" aria-label="请求时序图，窄屏可横向滚动"><div class="lane-headers"><span>Proxy</span><span>P Scheduler</span><span>P Worker</span><span>D Scheduler</span><span>D Worker</span></div><svg id="journey-svg" viewBox="0 0 900 360" role="img" aria-label="当前请求的控制消息与数据传输时序"></svg></div><div class="legend"><span><i class="blue"></i>控制 / 调度</span><span><i class="green"></i>KV 数据</span><span><i class="amber"></i>生命周期</span></div><div class="control-row"><button class="secondary" id="journey-prev">上一步</button><button class="primary" id="journey-next">下一步</button><button class="quiet" id="journey-reset">重新开始</button><span id="journey-count"></span></div><div class="step-dots" id="journey-dots" aria-label="选择流程步骤"></div></div>
+  <aside class="journey-detail" aria-live="polite"><span class="label" id="step-phase"></span><h3 id="step-title"></h3><p id="step-desc"></p><div class="state-list"><div><span>P 请求</span><b id="state-p"></b></div><div><span>D 请求</span><b id="state-d"></b></div><div><span>P KV</span><b id="state-pkv"></b></div><div><span>D KV</span><b id="state-dkv"></b></div></div><p class="step-note" id="step-note"></p><button class="code-button" id="step-code">打开对应源码</button></aside></div>
+  <aside class="note">D 恢复计算与 P 回收源块的反馈可独立推进，无需等待彼此完成。</aside>
+</section>
+
+<section class="slide" id="blocks" data-title="KV 块映射" data-stage="总体流程" hidden>
+  <p class="eyebrow">LOGICAL TOKENS / PHYSICAL BLOCKS</p><h2>交接的是内容，不是相同的 block ID</h2><p class="subtitle">P 与 D 各自分配物理块。Connector 把远端块列表映射到本地目标块，保持 token、层和分片的对应关系。</p>
+  <div class="mapper-controls panel"><label>Prompt 长度 <input id="prompt-length" type="range" min="4" max="24" value="10"><output id="prompt-value">10</output></label><label>block size <select id="block-size"><option value="4">4 tokens</option><option value="8">8 tokens</option></select></label><label>D 已命中的完整块 <select id="cached-blocks"></select></label></div>
+  <div class="map-head"><span>逻辑 token 区间</span><span>P 物理块</span><span>动作</span><span>D 物理块</span></div><div id="block-map" class="block-map"></div>
+  <div class="two-col compact"><article class="panel"><h3>为什么先分配，再接收？</h3><p>远端 KV 必须写到 D 已确定的目标地址。异步加载期间，本地空间已被占用，但数据还不能被模型读取。</p><button class="code-button" data-code="allocate">allocate_slots()</button></article><article class="panel"><h3>部分块的边界</h3><p>最后一个块可能只有部分有效 token。图中只标有效范围，不假设实际传输字节数恰好等于有效 token 数；布局、对齐和 connector 实现决定传输粒度。</p><button class="code-button" data-code="meta">build_connector_meta()</button></article></div>
+  <aside class="note" id="map-summary"></aside>
+</section>
+
+<section class="slide" id="handoff" data-title="三个关键边界" data-stage="总体流程" hidden>
+  <p class="eyebrow">THREE BOUNDARIES</p><h2>请求结束、数据就绪、继续计算，是三件事</h2><p class="subtitle">P 计算结束后保留源块；D 接收完成后等待调度，再进入前向计算。</p>
+  <div class="boundary-grid"><article class="panel"><span class="boundary-number">P</span><h3>计算结束，源 KV 仍需保留</h3><p>P 完成这次请求后，connector 返回延迟释放标志与远端访问参数。后续仍有 D 在读取这些内存。</p><div class="mini-state">FINISHED <span>≠</span> KV 已回收</div><button class="code-button" data-code="producer">request_finished()</button><button class="code-button" data-code="free">Scheduler 释放逻辑</button></article><article class="panel"><span class="boundary-number">KV</span><h3>接收完成，回到待调度</h3><p>Worker 的完成结果进入 EngineCore。D 记录 finished_recving，再在后续调度中解除阻塞，重新检查预算与资源。</p><div class="mini-state">REMOTE_KVS <span>→</span> WAITING</div><button class="code-button" data-code="complete">完成反馈</button><button class="code-button" data-code="ready">解除阻塞</button></article><article class="panel"><span class="boundary-number">D</span><h3>尾 token 与 logits 的交接</h3><p>D 接收原始 prompt。完整 prompt KV 命中后，Scheduler 回退一个 token，让 D 重算最后一个 prompt token 并获得采样所需 logits。</p><div class="mini-state">10 个 KV <span>→</span> 从位置 9 计算</div><button class="code-button" data-code="tail">尾 token 处理</button></article></div>
+  <aside class="note">本例 Proxy 设置 P 的 max_tokens=1，D 仍接收原始 prompt，并重算末 token 的 logits。其他交接协议需核对 D 实际收到的 token IDs 与起始位置。</aside>
+</section>
+
+<section class="slide" id="completion" data-title="总体：完成反馈与恢复" data-stage="总体流程" hidden>
+  <p class="eyebrow">TRANSFER COMPLETION</p><h2>传输完成后，Scheduler 如何恢复请求</h2><p class="subtitle">Worker 上报传输结果，跨 rank 聚合后交给 Scheduler，决定请求恢复、终止或重算。</p>
+  <div class="mg-callchain"><span>匹配外部前缀</span><span>分配目标块</span><span>构造元数据 / 等待 KV</span><span>Worker READ</span><span>完成报告聚合</span><span>Scheduler 处理结果</span><span>解除阻塞 / 重新调度</span></div>
+  <div class="mg-gates"><article class="panel"><span class="label">Worker 内</span><h3>本请求已提交的 READ 全部停止</h3><p>Future 完成包括读取及必要后处理。部分提交或读取失败，也必须等已知在途任务结束；不能一报错就回收仍被 DMA 访问的块。</p><button class="code-button" data-code="mg-track">pending Future 集合</button><button class="code-button" data-code="mg-read">READ 与后处理</button></article><article class="panel"><span class="label">Worker 间</span><h3>聚合预期数量的请求完成报告</h3><p><code>expected_finished_count</code> 数的是 Worker 完成通知。失败标记先保存，待预期完成报告收齐后，与完成结果一并传出；该计数不是 block、layer 或 group 数量。</p><button class="code-button" data-code="mg-aggregate">完成计数</button><button class="code-button" data-code="mg-aggregate-failure">失败与完成一起发布</button></article><article class="panel"><span class="label">Scheduler</span><h3>先处理失败，再决定恢复</h3><p>正常结果进入后续解除阻塞检查，回到 WAITING 后还要满足预算与容量。失败结果走错误终止或本地重算，不能沿用部分接收内容直接 decode。</p><button class="code-button" data-code="mg-failed">请求级失败策略</button><button class="code-button" data-code="ready">正常解除阻塞</button></article></div>
+  <div class="two-col"><article class="panel"><h3>D 恢复调度与 P 释放源块分别推进</h3><p>D 侧 connector 消费聚合完成结果，排队发送释放通知；P 收到后把它转成 <code>finished_sending</code>。D 恢复计算与 P 回收可独立推进；错误结果在在途读取已停止后也需要完成资源清理。</p><button class="code-button" data-code="mg-ack">D 通知与 P 完成反馈</button><button class="code-button" data-code="complete">Scheduler 消费完成结果</button></article><article class="panel"><h3>收到 KV 后，下一轮如何恢复</h3><p>Scheduler 将 WAITING_FOR_REMOTE_KVS 请求恢复为 WAITING；随后重新检查 token 预算与 block 容量，再将它放入前向计算批次。</p><button class="secondary" data-go="journey">回看完整交互时序</button><button class="code-button" data-code="wait">等待远端 KV</button><button class="code-button" data-code="budget">恢复后检查预算</button></article></div>
+  
+</section>
+
+<section class="slide" id="code" data-title="源码地图" data-stage="总体流程" hidden>
+  <p class="eyebrow">SOURCE MAP</p><h2>把一条请求链，映射到具体函数</h2><p class="subtitle">按请求阶段查找 Scheduler、Connector 与 Worker 的对应函数。</p>
+  <div id="code-map" class="code-map"></div>
+  
+</section>
+
+<section class="slide" id="ascend" data-title="进阶专题目录" data-stage="进阶专题" hidden>
+  <p class="eyebrow">KV TRANSFER TOPICS</p><h2>从缓存布局到并行传输</h2><p class="subtitle">沿着缓存注册、块地址、head 分片与 token 分片，理解不同配置下的 KV 传输。</p>
+  <div class="table-scroll panel"><table class="feature-table"><thead><tr><th>专题</th><th>核心问题</th><th>传输要点</th></tr></thead><tbody>
+  <tr><td><b>KV 注册与传输</b><small>3 页 · 分组、注册与块地址</small></td><td>GLM-5.3-Flash Hybrid 多组缓存、KV cache 注册、按 spec 计算 block IDs 与地址。</td><td>Full/MLA、SWA、Mamba 与 circular。<button class="secondary" data-go="kv-hybrid">进入专题</button></td></tr>
+  <tr><td><b>P/D 的 TP 不对等</b><small>2 页 · head 与状态分片</small></td><td>BNBD/HND 为什么便于直接传输；根据 head 交集计算地址；Mamba 的 recurrent 与 conv 如何切片。</td><td>从 block 起点进一步定位块内片段。<button class="secondary" data-go="tp-heads">进入专题</button></td></tr>
+  <tr><td><b>CP：DCP 的 block 拉取</b><small>3 页 · token、rank 与物理块</small></td><td>Virtual Block 与交错存储；P/D 不同 DCP 下的块配对；前缀命中、interleave 与 kernel block 对齐。</td><td>按全局 token 位置找到源 rank 和两端 kernel block。<button class="secondary" data-go="cp-layout">进入专题</button></td></tr>
+  <tr><td><b>Layerwise</b><small>1 页 · 逐层发送流程</small></td><td>D 先分配目标块，P 随各层 KV 就绪发起 WRITE，与后续层计算重叠。</td><td>全部传输结束后，D 汇总完成通知并恢复解码。<button class="secondary" data-go="layerwise">进入专题</button></td></tr>
+  </tbody></table></div>
+  <div class="control-row"><button class="secondary" data-go="journey">请求时序</button><button class="secondary" data-go="completion">完成与恢复</button></div>
+</section>
+
+<section class="slide" id="kv-hybrid" data-title="KV 注册与传输：Hybrid 多组" data-stage="进阶专题" hidden>
+  <p class="eyebrow">KV REGISTRATION &amp; TRANSFER · 1 / 3</p><h2>GLM-5.3-Flash：一个请求，五组块表</h2><p class="subtitle">MTP=3 示例：1 组 MLA + Indexer、1 组 circular、3 组 KDA。同组层共用 block IDs，各层仍按自己的缓存基址与 spec 计算地址。</p>
+  <article class="panel hybrid-model"><span class="label">模型结构 → CACHE GROUP · 层号从 0 开始</span><div class="hybrid-architecture"><div class="hybrid-repeat"><span class="hybrid-layer kda">KDA<br><small>4j → G2</small></span><span class="hybrid-layer kda">KDA<br><small>4j+1 → G3</small></span><span class="hybrid-layer kda">KDA<br><small>4j+2 → G4</small></span><span class="hybrid-layer mla">MLA<br><small>4j+3 → G0/G1</small></span><b>× 11<br><small>j = 0…10</small></b></div><span class="hybrid-plus">＋</span><span class="hybrid-layer kda">KDA<br><small>L44 → G2</small></span><span class="hybrid-plus">＋</span><span class="hybrid-layer mla">MTP · MLA<br><small>L45 → G0/G1</small></span></div><p>45 个主干层 = 34 KDA + 11 MLA；另有 <b>1 个 MTP 层，复用执行 3 步草拟</b>。连续 KDA 最长为 3 层，因此按排序后的 KDA 层每隔 3 项分组，得到 <b>12 / 11 / 11 层</b>；不是因为 MTP=3 才有 3 个 KDA 组。</p></article>
+  <article class="panel hybrid-example"><div class="panel-heading"><h3>请求 R 的缓存分组与块分配</h3><label>主模型 token 数 N <select id="hybrid-tokens"><option value="640">640</option><option value="1280" selected>1280</option><option value="1300">1300</option></select></label></div><p class="hybrid-settings">普通调度 · lookahead=3 · attention B=640 · 无 prefix cache · 原生 MTP（ReplaySSM 关闭）</p><div class="hybrid-legend"><span><i class="formal"></i>已分配的历史 / 正式槽</span><span><i class="scratch"></i>投机预留槽</span><span><i class="ring"></i>完整 ring</span></div><div id="hybrid-groups" aria-live="polite"></div><div id="hybrid-block-tuple" class="kv-formula"></div><p class="hybrid-caption">同一组的所有层共用一份 global block pool 块表。预留槽已分配，不代表其中已有有效状态；同一 block ID 在各层的地址仍不同。</p><div class="control-row"><button class="code-button" data-code="kv-glm-groups">五组顺序</button><button class="code-button" data-code="kv-glm-partition">KDA 的 12 / 11 / 11</button><button class="code-button" data-code="kv-mamba-allocate">Mamba 分配</button><button class="code-button" data-code="kv-ring-allocate">circular 分配</button></div></article>
+  <details class="panel hybrid-details"><summary>配置条件与 block size 推导</summary><p>主模型与 MTP 缓存位于同一 KV 配置，TP=8、PP=1、无 CP；max_model_len=133120，KV/conv 为 BF16，recurrent 为 FP32，初始 block size 请求为 128。独立 MTP 缓存配置的层数与分组需分别计算。</p><p>该条件下 KDA 原始状态页为 561152 B，MLA 每 token 为 1024 B；覆盖状态页并按 128 token 对齐：<code>B = 128 × ceil(ceil(561152 / 1024) / 128) = 640</code>。关闭 prefix cache 时，Mamba 的逻辑 B 为 max_model_len，单请求保留 1 个正式状态块 + 3 个投机块；仅将 mamba_cache_mode 设为 align 不会改变这一条件。</p><p>Indexer 的压缩比为 4，circular 每层的 ring capacity 为 <code>4 + 3 = 7</code> 行；这 7 行在一个逻辑状态块内部，不是 7 个 block IDs。上方展示普通调度 lookahead=3；异步远端 KV 接收阶段的 attention lookahead 为 0。</p><p>模型配置：<a href="https://huggingface.co/zai-org/GLM-5.3-Flash/blob/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/config.json" target="_blank" rel="noopener">固定 revision 的 config.json</a>。</p><div class="control-row"><button class="code-button" data-code="kv-mtp-reuse">MTP 层复用</button><button class="code-button" data-code="kv-block-sizing">B 的对齐</button><button class="code-button" data-code="kv-mamba-reserve">投机预留数量</button><button class="code-button" data-code="kv-ring-capacity">ring 行数</button><button class="code-button" data-code="mg-spec">layer → group / spec</button></div></details>
+  <article class="panel align-example">
+    <div class="panel-heading"><h3>Align mode：旧状态释放，逻辑位置保留</h3><label>阶段 <select id="align-stage"><option value="0">640 tokens · 首个状态</option><option value="1">1280 tokens · 回收前</option><option value="2">1280 tokens · 回收后</option><option value="3" selected>1920 tokens · 回收后</option></select></label></div>
+    <p class="hybrid-settings">enable_prefix_caching=true · mamba_cache_mode=align · KDA B=640 · MTP=3 · 无前缀命中、无额外 checkpoint。以 G2 为例，物理块号为示意值。</p>
+    <div class="hybrid-legend"><span><i class="formal"></i>当前正式状态</span><span><i class="scratch"></i>投机预留槽</span><span><i class="retiring"></i>待回收的旧状态</span><span><i class="invalid"></i>∅ / null_block</span></div>
+    <div id="align-blocks" class="align-blocks" aria-live="polite"></div>
+    <p id="align-explanation" class="align-explanation"></p><div id="align-transfer" class="kv-formula"></div>
+    <p class="hybrid-caption">∅ 占据逻辑块表的位置，但不持有该请求的有效状态页。释放的是请求对旧块的引用；物理页可保留为前缀缓存或由块池复用，不等于清零或归还 HBM。跨块时，上一状态须完成复制与消费后才能释放；投机预留页也可能转为后续正式页。</p>
+    <div class="control-row"><button class="code-button" data-code="kv-align-config">align 与 prefix cache 条件</button><button class="code-button" data-code="kv-align-allocate">状态槽与 null 占位</button><button class="code-button" data-code="kv-align-free">旧状态替换为 null</button></div>
+  </article>
+  <aside class="note">PD 传输时逐层选对应组：MLA 与 Indexer 查 G0；circular 查 G1 并传完整状态页；KDA 查 G2–G4 的正式状态槽，投机尾槽不随正式状态搬运。P/D 分别查询各自 group 映射，物理块号无需相同。</aside>
+  <div class="control-row"><button class="primary" data-go="kv-register">查看 KV 注册</button><button class="quiet" data-go="ascend">返回专题目录</button></div>
+</section>
+
+<section class="slide" id="kv-register" data-title="KV 注册与传输：注册缓存" data-stage="进阶专题" hidden>
+  <p class="eyebrow">KV REGISTRATION &amp; TRANSFER · 2 / 3</p><h2>注册可访问的内存，发布可计算地址的描述符</h2><p class="subtitle"><code>register_kv_caches(kv_caches)</code> 接收按 layer name 组织的缓存。注册发生在缓存建立后，请求到来时再提供具体 block IDs。</p>
+  <div class="kv-three"><article class="panel"><span class="label">关联</span><h3>找到层、组与 spec</h3><p>从配置建立 layer → group / spec 映射，将该层 tensor 或 tensor 列表整理成组件。</p><button class="code-button" data-code="mg-spec">映射入口</button></article><article class="panel"><span class="label">注册</span><h3>向 TE 注册 backing 内存</h3><p>按实际 backing storage 汇总注册范围，避免把共享视图当成独立分配重复注册；调用传输引擎注册这些地址区间。</p><button class="code-button" data-code="kv-regions">收集 storage 范围</button><button class="code-button" data-code="mg-register">注册并发布</button></article><article class="panel"><span class="label">描述</span><h3>按层发布组件信息</h3><p>握手包含层名、group、block size，以及每个组件的 base、stride、payload 和展开比例。</p><button class="code-button" data-code="mg-handshake">握手字段</button></article></div>
+  <div class="two-col"><article class="panel"><h3>普通组件怎样生成描述符</h3><div class="kv-formulas"><code>base = tensor.data_ptr()</code><code>stride = tensor.stride(0) × element_size</code><code>block_len (= payload) = prod(block_shape) × element_size</code><code>scale = tensor.shape[0] / num_blocks</code></div><p><b>stride</b> 决定相邻物理块地址间距，<b>block_len（payload）</b> 是该组件每块的有效字节数；块跨度还可能包含其他组件或 padding。</p><button class="code-button" data-code="kv-descriptor">描述符计算</button></article><article class="panel"><h3>Full、MLA、Mamba 共用同一接口</h3><p>Full 可按 K/V 组件记录；Mamba 按状态组件记录。MLA 共享页满足布局条件时，会把 NoPE/RoPE 覆盖的物理 span 合成页描述符，不能固定假设“一层必有 K、V 两份”。</p><button class="code-button" data-code="kv-mla-page">MLA 共享页描述符</button><p class="kv-formula">注册描述符 + 请求 block IDs<br>→ 源地址、目标地址、传输长度</p></article></div>
+  <aside class="note">注册范围覆盖 backing 内存，实际请求按组件 payload 搬运；注册本身不传递请求 KV 内容。</aside>
+  <figure class="panel glm-physical" aria-labelledby="glm-physical-title">
+    <div class="panel-heading"><h3 id="glm-physical-title">GLM-5.3-Flash：缓存组如何使用底层 block</h3><label>突出显示 <select id="pool-group"><option value="all">全部组</option><option value="0">G0 · MLA + Indexer</option><option value="1">G1 · circular tail</option><option value="2">G2 · KDA</option><option value="3">G3 · KDA</option><option value="4">G4 · KDA</option></select></label></div>
+    <p class="hybrid-settings">TP=8、PP=1、无 CP、MTP=3；主模型与 MTP 共用 KV 配置；MLA / Indexer / conv 为 BF16，recurrent / tail 为 FP32，attention B=640。</p>
+    <div class="pool-summary"><span><b>12 个 main 池</b>每页 655,360 B（640 KiB）</span><span><b>12 个 small 池</b>每页 40,960 B（40 KiB）</span><span><b>同一套全局 block ID</b>各组分别申请，活跃 ID 互不重叠</span></div>
+    <p>每一行是一个独立 backing allocation，横向按物理 block ID 定位。main 池由同序号的 MLA、G2/G3/G4 层共用；small 池由同层 Indexer 与 tail 共用。下图截取 6 个 ID，展示一种合法分配。</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="GLM 缓存池与 block ID 布局，窄屏可横向滚动"><table class="pool-grid"><thead><tr><th>底层内存池</th><th>b=1<small>G0</small></th><th>b=2<small>G0</small></th><th>b=3<small>G1</small></th><th>b=4<small>G2</small></th><th>b=5<small>G3</small></th><th>b=6<small>G4</small></th></tr></thead><tbody id="pool-rows"></tbody></table></div>
+    <figcaption class="hybrid-caption">main[0] 中两格 L3 · MLA 分别标为物理块 b=1 和 b=2：同一个 L3 层的缓存跨两个 block 存放，每块保存不同 token 区间，层数仍为 1。b=4 则存 L0 的 KDA；这些页共享池基址。G0 的同一个 ID 同时索引 main 池中的 MLA 与 small 池中的 Indexer。灰格表示当前 ID 的所属组不使用该池，不是另有一份空闲 block 可分配。</figcaption>
+    <div class="control-row"><button class="code-button" data-code="kv-glm-physical">共享池与物理页描述符</button><button class="code-button" data-code="kv-glm-page-classes">main / small 页对齐</button></div>
+    <details class="hybrid-details"><summary>池容量与地址关系</summary><p><code>main_slot_count = max(12, 12, 11, 11) = 12</code>；small_slot_count=12。每个 main 池预分配 <code>num_blocks × 655360</code> 字节，每个 small 池预分配 <code>num_blocks × 40960</code> 字节。总缓存池为 <code>num_blocks × 8,355,840 B</code>，不含权重与其他运行时内存。</p><p>同一池中的别名层使用 <code>offset=0、layer_stride=0</code>，页起点为 <code>pool_base + b × page_size</code>。同一组内的不同层放在不同池；不同组共用池时依靠互不重叠的活跃 block ID 防止覆盖。地址示意按分配与视图规则展开，不代表连续的跨池 HBM 地址。</p></details>
+  </figure>
+  <figure class="panel glm-physical" aria-labelledby="glm-stride-title">
+    <div class="panel-heading"><h3 id="glm-stride-title">放大 KDA 物理页：block_len 与 stride</h3><label>组件 <select id="layout-component"><option value="conv">conv · BF16</option><option value="recurrent">recurrent · FP32</option></select></label></div>
+    <p>每个 KDA 页按 <b>conv → recurrent → padding</b> 排列。两个组件是同一 backing 的不同视图；每个组件自己的 <code>base</code> 指向该组件在第 0 页内的起点。</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="两张相邻 KDA 页的组件和跨度"><div class="state-page-diagram">
+      <div class="state-page-labels"><b>物理页 b</b><b>物理页 b+1</b></div>
+      <div class="state-page-pair"><div class="state-page"><span class="seg conv" data-component="conv">conv<small>36 KiB</small></span><span class="seg recurrent" data-component="recurrent">recurrent<small>512 KiB</small></span><span class="seg padding">padding<small>92 KiB</small></span></div><div class="state-page"><span class="seg conv" data-component="conv">conv<small>36 KiB</small></span><span class="seg recurrent" data-component="recurrent">recurrent<small>512 KiB</small></span><span class="seg padding">padding<small>92 KiB</small></span></div></div>
+      <div class="stride-ruler" id="stride-ruler"><span>stride = 655,360 B · 相邻页中同一组件起点之间的距离</span></div>
+    </div></div>
+    <div id="layout-measures" class="kv-formulas" aria-live="polite"></div>
+    <figcaption class="hybrid-caption">图中宽度不按字节比例。<code>block_len</code> 是该组件一个传输块的有效字节数；<code>stride</code> 是相邻块起点的字节间距，不是 padding 大小。对 KDA 的单个组件来说，stride − block_len 还包含另一组件。MLA / Indexer 若把一个 scheduler page 拆成多个 kernel blocks，描述符按 kernel block 记录，不能直接套用整页跨度。</figcaption>
+    <div class="table-scroll"><table class="layout-sizes"><thead><tr><th>同一条件下的页内容</th><th>有效数据</th><th>物理页大小</th><th>页尾 padding</th></tr></thead><tbody><tr><td>MLA · 640 × 512 × BF16</td><td>655,360 B</td><td>655,360 B</td><td>0</td></tr><tr><td>KDA · conv + recurrent</td><td>36,864 + 524,288 B</td><td>655,360 B</td><td>94,208 B</td></tr><tr><td>Indexer · 160 × 128 × BF16</td><td>40,960 B</td><td>40,960 B</td><td>0</td></tr><tr><td>Tail · 7 × (128 + 128) × FP32</td><td>7,168 B</td><td>40,960 B</td><td>33,792 B</td></tr></tbody></table></div>
+    <div class="control-row"><button class="code-button" data-code="kv-state-views">同一页拆成状态视图</button><button class="code-button" data-code="kv-descriptor">block_len / stride 计算</button></div>
+  </figure>
+  <button class="primary" data-go="kv-blocks">查看 block IDs 与地址计算</button>
+</section>
+
+<section class="slide" id="kv-blocks" data-title="KV 注册与传输：按 spec 计算地址" data-stage="进阶专题" hidden>
+  <p class="eyebrow">KV REGISTRATION &amp; TRANSFER · 3 / 3</p><h2>先按 spec 配对 block IDs，再代入地址公式</h2><p class="subtitle">条件：对称 TP、无 CP、两端逻辑 block size 相同。按 layer 找到 P/D 块表，再依据 spec 配对；Full/MLA 的实际组件布局由注册描述符确定。</p>
+  <div class="panel table-scroll"><table class="feature-table kv-rules"><thead><tr><th>kv_cache_spec</th><th>block IDs 计算</th><th>关键代码</th></tr></thead><tbody>
+    <tr><td><b>Full / MLA</b></td><td>逻辑块展开：<code>b → b × scale + offset</code>。D 使用待填块；P 展开后跳过 <code>computed_tokens // kernel_block_size</code> 个块，再配对。</td><td><button class="code-button" data-code="kv-full-pair">普通块映射</button></td></tr>
+    <tr><td><b>SWA</b></td><td>恢复两端后缀的逻辑起点，取较大的共同起点，再裁剪、展开、配对；不能从两份后缀第 0 项直接 zip。</td><td><button class="code-button" data-code="mg-swa-align">后缀对齐</button></td></tr>
+    <tr><td><b>Mamba</b></td><td>P 发布时去掉投机尾块，取发布列表最后一项；D 取 <code>local_ids[-sD-1]</code> 正式槽，然后逐状态组件算地址。</td><td><button class="code-button" data-code="mg-state-pair">正式状态槽</button></td></tr>
+    <tr><td><b>circular</b></td><td><b>P/D 配置与布局完全相同</b>时：各一个逻辑状态块，按相同 scale 展开并整页配对。物理 block ID 与基址仍可不同。</td><td><button class="code-button" data-code="mg-ring-pair">整页块配对</button></td></tr>
+  </tbody></table></div>
+  <div class="panel kv-example"><div class="panel-heading"><h3>块配对与地址算例</h3><label>类型 <select id="kv-kind"><option value="full">Full</option><option value="mla">MLA</option><option value="swa">SWA</option><option value="mamba">Mamba</option><option value="circular">circular（P/D 相同）</option></select></label></div><div id="kv-example-rule" class="kv-example-rule" aria-live="polite"></div><div class="kv-three"><div><span class="label">P 源块</span><code id="kv-p-blocks"></code></div><div><span class="label">D 目标块</span><code id="kv-d-blocks"></code></div><div><span class="label">选择组件</span><select id="kv-component" aria-label="缓存组件"></select></div></div><p class="kv-formula">P 地址 = P_base + P_kernel_id × P_stride<br>D 地址 = D_base + D_kernel_id × D_stride · 长度 = payload</p><div id="kv-addresses" class="table-scroll"></div><div class="control-row"><button class="code-button" data-code="kv-expand">block 展开</button><button class="code-button" data-code="mg-address">地址公式</button><button class="code-button" data-code="mg-state-address">状态组件地址</button></div></div>
+  <div class="control-row"><button class="secondary" data-go="ascend">返回专题目录</button><button class="secondary" data-go="tp-heads">继续：TP 不对等</button></div>
+</section>
+
+<section class="slide" id="tp-heads" data-title="TP 不对等：布局与 head 地址" data-stage="进阶专题" hidden>
+  <p class="eyebrow">UNEQUAL TP · 1 / 2</p><h2>让一个 head 的数据连续，再按 head 交集传输</h2><p class="subtitle">以 GQA 的单个 K 或 V cache 为例：P/D 的 TP 不同，每个 rank 持有的 KV-head 数就可能不同。块内布局决定这些 head 能否直接复制。</p>
+  <div class="two-col tp-layouts"><article class="panel"><span class="label">BNBD / HND · HEAD 在 TOKEN 之前</span><h3>[num_blocks, H, N, d]</h3><div class="tp-byte-row" id="tp-hnd-bytes"></div><p>图中取 H2–H3：所有 token 的数据是一段连续内存。BNBD 的两个 B 分别表示 block 数与 block size，N 表示 head 数；HND 中 H 表示 head，N 表示块内 token。</p></article><article class="panel"><span class="label">BBND / NHD · TOKEN 在 HEAD 之前</span><h3>[num_blocks, N, H, d]</h3><div class="tp-byte-row" id="tp-nhd-bytes"></div><p>同样取 H2–H3，每个 token 都有一段，段与段之间夹着其他 head。需要逐 token 搬运或重排；当前直接按 head 切片的路径使用 HND，避免这一步。</p></article></div>
+  <div class="panel tp-example"><div class="panel-heading"><h3>8 个 KV-head：拆给更多 rank，或汇入更少 rank</h3><div class="tp-controls"><label>方向 <select id="tp-direction"><option value="2-4">P TP2 → D TP4</option><option value="4-2">P TP4 → D TP2</option></select></label><label>D rank <select id="tp-rank"></select></label></div></div><div id="tp-owners" class="tp-owners" aria-live="polite"></div><p class="tp-settings">N=4 tokens/block，d=64，BF16：每个 head 的块内长度 L=4×64×2=512 B。P block=7，D block=9；本例块无 padding。</p><div class="tp-formulas"><code>[a,b) = P 的全局 head 区间 ∩ D 的全局 head 区间</code><code>P_addr = P_base + p_block × P_stride + (a − P_head_start) × L</code><code>D_addr = D_base + d_block × D_stride + (a − D_head_start) × L</code><code>length = (b − a) × L</code></div><div id="tp-addresses" class="table-scroll"></div><div class="control-row"><button class="code-button" data-code="tp-layout">为什么要求 HND</button><button class="code-button" data-code="tp-head-interval">rank → head 区间</button><button class="code-button" data-code="tp-head-overlap">两端 head 交集</button><button class="code-button" data-code="tp-head-bytes">块内偏移与长度</button></div></div>
+  <aside class="note">区间按 <b>KV-head</b> 数计算，不是 Q-head 数。TP 超过 KV-head 数时，多个 rank 复制同一个 head，选其中一个完整副本即可。MLA 的共享 latent cache 不沿普通 KV-head 切分；单 head NHD 与 HND 字节等价。该算例无 CP，使用普通块配对规则。</aside><button class="primary" data-go="tp-mamba">继续：Mamba 的 TP 不对等</button>
+</section>
+
+<section class="slide" id="tp-mamba" data-title="TP 不对等：Mamba 状态切片" data-stage="进阶专题" hidden>
+  <p class="eyebrow">UNEQUAL TP · 2 / 2</p><h2>Mamba：recurrent 按 head，conv 按行与投影段</h2><p class="subtitle">先选正式状态块，再切块内组件。GDN/KDA 的 conv 包含 Q、K、V 三段，recurrent 状态按 head 排列。</p>
+  <div class="two-col"><article class="panel"><span class="label">RECURRENT · [H_local, d, d]</span><h3>一组 head 对应一个连续状态片段</h3><p>令 r=max(TP_P,TP_D)/min(TP_P,TP_D)，k 是大 TP 一侧 rank 在对应 r 个 rank 中的编号，S 是较小状态片段的字节数。</p><div class="tp-formulas"><code>P TP &lt; D TP：P_offset=k×S，D_offset=0</code><code>P TP &gt; D TP：P_offset=0，D_offset=k×S</code></div><p>两个方向都传 S 字节；P TP 更大时，D 从多个 P rank 拼齐自己的状态。</p></article><article class="panel"><span class="label">CONV · [R, C_local]</span><h3>逐行、逐投影段取对应通道</h3><p>每行是 <b>[Q_local | K_local | V_local]</b>。例如 P 的每行 24 个通道，D 只要后半 head：应取行内通道 [4:8]（Q）、[12:16]（K）、[20:24]（V），不能取整行后 12 个通道。</p><div class="tp-formulas"><code>offset = (row × C_local + projection_start + shard_start) × dtype_bytes</code></div><p>Mamba1 为一个投影段；Mamba2 为 [x | B | C]；GDN/KDA 为 [Q | K | V]，每段独立算偏移。</p></article></div>
+  <div class="panel tp-example"><div class="panel-heading"><h3>同一正式块，两个组件分别算地址</h3><div class="tp-controls"><label>方向 <select id="mamba-direction"><option value="2-4">P TP2 → D TP4</option><option value="4-2">P TP4 → D TP2</option></select></label><label>D rank <select id="mamba-rank"></select></label><label>组件 <select id="mamba-component"><option value="conv">conv · BF16</option><option value="recurrent">recurrent · FP32</option></select></label></div></div><p id="mamba-shapes" class="tp-settings"></p><div id="mamba-slices" class="tp-state-diagram" aria-live="polite"></div><p class="tp-settings">P 正式 block=5，D 正式 block=9。每个组件分别计算 <code>地址 = base + 正式 block ID × stride + 块内 offset</code>；表中偏移与长度均为字节。</p><div id="mamba-addresses" class="table-scroll"></div><div class="control-row"><button class="code-button" data-code="tp-mamba-ranks">源 rank 的选择</button><button class="code-button" data-code="tp-conv-projections">识别投影段</button><button class="code-button" data-code="tp-conv-slices">逐行生成片段</button><button class="code-button" data-code="tp-state-slices">recurrent 与最终地址</button></div></div>
+  <aside class="note">本例为 TP 分片状态、无 CP、TP 比例为整数。标记 <code>tp_replicated=True</code> 的状态则选择一个完整源副本，逐组件整块复制。投机预留槽不参与正式状态交接。</aside><div class="control-row"><button class="secondary" data-go="ascend">返回专题目录</button><button class="primary" data-go="cp-layout">继续：DCP 的 block 拉取</button></div>
+</section>
+
+<section class="slide" id="cp-layout" data-title="CP：DCP 的 token 与 slot" data-stage="进阶专题" hidden>
+  <p class="eyebrow">CONTEXT PARALLEL · 1 / 3</p><h2>DCP 把同一个 KV-head 的 token 分散到多张卡</h2><p class="subtitle">每连续 I 个 token 形成一个 stripe，依次交给 C 个 DCP rank；各 rank 只保存属于自己的 stripe。</p>
+  <div class="kv-three"><article class="panel"><span class="label">B · SCHEDULER PAGE</span><h3>每张卡的页容量</h3><p>示例 B=8；一个 Virtual Block 覆盖全局 <b>B×C</b> 个 token，同一个页表项在 C 张卡上各保存其中 8 个。</p></article><article class="panel"><span class="label">K · KERNEL BLOCK</span><h3>实际寻址与复制单位</h3><p>示例 K=4，scale=B/K=2。scheduler block b 展开为 kernel IDs <b>2b、2b+1</b>。</p></article><article class="panel"><span class="label">I · INTERLEAVE</span><h3>连续多少 token 换卡</h3><p>I 决定 token 的归属。TP 划分 head，DCP 在同一 head 片段内继续划分序列。</p></article></div>
+  <article class="panel cp-example"><div class="panel-heading"><h3>全局 token → owner rank → 本地 slot</h3><div class="tp-controls"><label>DCP C <select id="cp-layout-c"><option>1</option><option selected>2</option><option>4</option></select></label><label>Interleave I <select id="cp-layout-i"><option>1</option><option selected>4</option></select></label><label>观察 token <select id="cp-token"></select></label></div></div><div id="cp-token-strip" class="cp-token-strip"></div><div id="cp-local-rows" aria-live="polite"></div><div id="cp-slot-detail" class="tp-formulas"></div><p id="cp-slot-rule" class="tp-settings"></p><button class="code-button" data-code="cp-slot">Slot mapping 源码</button></article>
+  <div class="tp-formulas"><code>stripe = floor(t / I)；owner = stripe % C</code><code>u = floor(stripe / C) × I + t % I　← 该 rank 的本地 token 位置</code><code>page = floor(u / B)；kernel_id = block_table[page] × (B/K) + floor((u % B)/K)</code><code>slot = kernel_id × K + u % K = block_table[page] × B + u % B；其他 rank 写入 -1</code></div><aside class="note">这里 B 能被 I 整除，公式与 Virtual Block 内计算等价。<code>dcp_sharded=False</code> 的状态组不使用这套序列切分；PCP 的计算切分也不能直接当作 KV 的 DCP 归属。</aside><button class="primary" data-go="cp-pull">继续：D 到哪些 P rank 拉块</button>
+</section>
+
+<section class="slide" id="cp-pull" data-title="CP：按 token 配对 P/D blocks" data-stage="进阶专题" hidden>
+  <p class="eyebrow">CONTEXT PARALLEL · 2 / 3</p><h2>按全局 token 位置，匹配 P 与 D 的块表</h2><p class="subtitle">D 只枚举自己拥有的 stripe。对每个 kernel block 的起始 token t，分别计算 P 的 owner、本地位置和 D 的本地位置，得到源 rank 与两端 block IDs。</p>
+  <div class="mg-callchain"><span>D 拥有的全局 token</span><span>→ P owner / P 本地位置</span><span>→ 两侧绝对 page 索引</span><span>→ kernel IDs</span><span>→ 按源 rank 批量 READ</span></div>
+  <article class="panel cp-example"><div class="panel-heading"><h3>同一段 KV，换一种 DCP 布局</h3><div class="tp-controls"><label>配置 <select id="cp-pull-case"><option value="2-1">P DCP2 → D DCP1</option><option value="1-2">P DCP1 → D DCP2</option><option value="2-4">P DCP2 → D DCP4</option><option value="4-2">P DCP4 → D DCP2</option></select></label><label>D rank <select id="cp-pull-rank"></select></label></div></div><p class="tp-settings">PCP=1，每端 TP=DCP；聚焦同一个 KV-head。B_P=B_D=8，K=4；DCP&gt;1 时 I=4，DCP1 连续存储。交接全局 token [0,16)，D 尚未计算前缀。</p><div id="cp-pull-bands"></div><div id="cp-pull-tables" class="cp-table-labels"></div><div id="cp-pull-rows" class="table-scroll"></div><div id="cp-pull-buckets" class="cp-buckets" aria-live="polite"></div><div class="control-row"><button class="code-button" data-code="cp-stripes">只遍历 D 的 stripe</button><button class="code-button" data-code="cp-block-pair">两侧 page → kernel IDs</button><button class="code-button" data-code="cp-rank-select">选择远端 DCP rank</button></div></article>
+  <div class="two-col"><article class="panel"><h3>同一个数字，不代表同一段 KV</h3><p>P0 的 block 14 与 P1 的 block 14 属于不同端点，存放不同 token。传输项必须同时保留 <b>源 rank + 源 block + D 目标 block</b>。</p><p>字节地址为：<code>base + kernel_id × stride + head_offset</code>。head_offset 由 P/D 的 KV-head 交集决定。</p></article><article class="panel"><h3>DCP 分片需要收齐，完整副本只选一份</h3><p>例如候选 rank 为 [0,1,2,3]，DCP=2，且 [0,1] 与 [2,3] 复制同一个 head 片段：先选一整组，再按 owner=0/1 取该组中的 rank。不能只随意选一张卡来代替整个 DCP 组。</p><button class="code-button" data-code="cp-head-groups">head 片段与 DCP 候选组</button></article></div><button class="primary" data-go="cp-boundaries">继续：不同 interleave 与前缀命中</button>
+</section>
+
+<section class="slide" id="cp-boundaries" data-title="CP：interleave 与传输边界" data-stage="进阶专题" hidden>
+  <p class="eyebrow">CONTEXT PARALLEL · 3 / 3</p><h2>页大小可以不同，但拉取单位必须对齐</h2><p class="subtitle">两端使用同一个 K。当前 Pull 路径要求 I 是 K 的正整数倍，且 B 能被 I 整除；这样每次 READ 都能搬完整 kernel block，无需在块内重排 token。</p>
+  <div class="two-col"><article class="panel"><h3>先定传输区间，再筛 D 的 owner</h3><div class="tp-formulas"><code>start = floor(computed_tokens / K) × K</code><code>end = min(D_prompt_tokens − 1, P_prompt_tokens)</code></div><p>end 为不包含在传输范围内的右端点。首尾都按完整 kernel block 搬运；多拷贝的边界字节不改变有效 token 范围。D 的末 token 留给后续前向。</p></article><article class="panel"><h3>用完整块表定位绝对 page</h3><p>前缀命中后，待填块表可能只剩后缀；但 <code>page=floor(u/B)</code> 是绝对页索引。D 必须查 <code>local_full_group_block_ids</code>，不能把后缀的第 0 项当成全请求的第 0 页。</p><button class="code-button" data-code="mg-capture">完整表与待填表</button></article></div>
+  <article class="panel cp-example"><div class="panel-heading"><h3>P 大页 / D 小页：按 token 位置重新配对</h3><div class="tp-controls"><label>P interleave <select id="cp-bound-i"><option value="8">8 · 可传输</option><option value="4">4 · 可传输</option><option value="1">1 · 与 K 不对齐</option></select></label><label>D rank <select id="cp-bound-rank"><option>0</option><option selected>1</option></select></label><label>D 已计算 <select id="cp-computed"><option>0</option><option selected>6</option><option>12</option><option>20</option></select></label><label>交接终点 <select id="cp-end"><option selected>18</option><option>20</option></select></label></div></div><p class="tp-settings">C_P=C_D=2；B_P=8、scale_P=2；B_D=4、scale_D=1；K=4、I_D=4。D prompt 长度=end+1，P 提供 end 个 token。</p><div id="cp-bound-status" class="cp-status" aria-live="polite"></div><div id="cp-bound-tables" class="cp-table-labels"></div><div id="cp-bound-rows" class="table-scroll"></div><div id="cp-bound-detail" class="tp-formulas"></div><div class="control-row"><button class="code-button" data-code="cp-alignment">kernel block / interleave 条件</button><button class="code-button" data-code="cp-range">传输起止位置</button></div></article>
+  <aside class="note">例如 I=1、K=4、C=2，P0 的一个块装 [t0,t2,t4,t6]，无法直接写入需要 [t0,t1,t2,t3] 的连续目标块。因此 Slot Mapping 能表达 I=1，不等于此整块 Pull 路径可在不同序列布局间直接传输。</aside><details class="panel"><summary>算例参数与服务配置的对应关系</summary><p>该版本的 MLA/SFA 可使用 DCP；GQA 保持原生 TP 分片、DCP=1。复制的 Indexer 与未按 DCP 分片的状态缓存，按各自 spec 路由。</p><p>实际启用 DCP KV transfer 时，<a href="https://github.com/vllm-project/vllm-ascend/blob/14fee16806a87674424f821a252a14d80aceab52/docs/source/developer_guide/Design_Documents/context_parallel.md#kv-cache-layout" target="_blank" rel="noopener">该版本 CP 文档</a>要求显式将 <code>cp_kv_cache_interleave_size</code> 设为缓存的 <code>block_size</code>。整块配对要求 I 是 K 的整数倍且能整除 B；实际服务还需满足所选后端的 interleave 约束。</p></details><div class="control-row"><button class="secondary" data-go="ascend">返回专题目录</button><button class="primary" data-go="layerwise">继续：Layerwise 流程</button></div>
+</section>
+
+<section class="slide" id="layerwise" data-title="Layerwise：逐层发送流程" data-stage="进阶专题" hidden>
+  <p class="eyebrow">LAYERWISE · 流程概览</p><h2>一层 KV 就绪，就可以开始发送</h2><p class="subtitle">MooncakeConnectorV2 开启 <code>use_layerwise</code> 后走 Push：P 把就绪层的 KV 写入 D，传输与 P 后续层的计算重叠。</p>
+  <div class="mg-callchain"><span>D 预分配</span><span>目标信息经 Proxy 交给 P</span><span>P 逐层 WRITE</span><span>DONE / ACK</span><span>D 恢复解码</span></div>
+  <div class="kv-three">
+    <article class="panel"><span class="label">准备目标</span><h3>D 先拿到接收用的块</h3><p>Proxy 先把请求送到 D。D 分配目标 KV blocks，将块表、端点及待接收 token 范围回传 metaserver；Proxy 再携带这些信息派发 P 的 prefill 请求。</p><button class="code-button" data-code="lw-alloc">D 回传目标信息</button></article>
+    <article class="panel"><span class="label">边计算，边传输</span><h3>P 随层就绪提交 WRITE</h3><p>每层通过 <code>save_kv_layer()</code> 标记 KV 就绪并记录设备事件。发送线程等该事件完成，再 WRITE 到 D 的对应地址；P 可继续计算后面的层。</p><button class="code-button" data-code="push">逐层发送入口</button></article>
+    <article class="panel"><span class="label">请求级交接</span><h3>传输完成后通知 D</h3><p>所需层和 token 范围传完后，P 发送 DONE，D 回复 ACK。D 收齐预期来源的完成报告，上报接收完成，由 Scheduler 恢复请求并继续解码。</p><button class="code-button" data-code="lw-done">WRITE 完成后通知</button></article>
+  </div>
+  <figure class="panel lw-flow" style="margin:20px 0"><div class="panel-heading"><h3>Layerwise 的一次交接</h3><span class="chip">时间从上到下</span></div>
+    <div class="table-scroll"><svg viewBox="0 0 1000 670" role="img" aria-labelledby="lw-flow-title lw-flow-desc" style="display:block;width:100%;min-width:780px;font-family:inherit;font-size:16px">
+      <title id="lw-flow-title">Layerwise Push 流程泳道图</title><desc id="lw-flow-desc">Proxy 先请求 D 分配块，D 回传目标信息后 Proxy 派发 P。P 计算 L0 后提交发送，L0 的 WRITE 与 L1 计算重叠。L1 发送结束后通知 DONE，D 回复 ACK，汇总完成后恢复解码。</desc>
+      <defs><marker id="lw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#497297"/></marker><marker id="lw-kv-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#26856b"/></marker></defs>
+      <g fill="#eaf2fb" stroke="#cbdced"><rect x="35" y="12" width="150" height="42" rx="8"/><rect x="295" y="12" width="170" height="42" rx="8"/><rect x="545" y="12" width="180" height="42" rx="8"/><rect x="805" y="12" width="170" height="42" rx="8"/></g>
+      <g text-anchor="middle" fill="#163c63" font-weight="700"><text x="110" y="39">Proxy / metaserver</text><text x="380" y="39">P · 计算</text><text x="635" y="39">P · 发送线程</text><text x="890" y="39">D · 接收与解码</text></g>
+      <g stroke="#cad8e5" stroke-width="2" stroke-dasharray="5 6"><path d="M110 62V645"/><path d="M380 62V645"/><path d="M635 62V645"/><path d="M890 62V645"/></g>
+      <g stroke="#497297" stroke-width="2" fill="none" marker-end="url(#lw-arrow)"><path d="M110 94H890"/><path d="M890 183H110"/><path d="M110 226H380"/></g>
+      <g fill="#355471" text-anchor="middle"><text x="500" y="85">请求先到 D</text><text x="500" y="174">回传目标块表与端点</text><text x="245" y="217">带目标信息派发 prefill</text></g>
+      <rect x="813" y="113" width="154" height="38" rx="7" fill="#e9f5ef" stroke="#a9d3bf"/><text x="890" y="138" fill="#23694f" text-anchor="middle">分配 KV blocks</text>
+      <rect x="300" y="247" width="160" height="40" rx="7" fill="#eaf2fb" stroke="#b6cde4"/><text x="380" y="273" fill="#215784" text-anchor="middle">计算 L0</text>
+      <path d="M380 318H635" stroke="#497297" stroke-width="2" marker-end="url(#lw-arrow)"/><text x="507" y="308" fill="#355471" text-anchor="middle">L0 KV 就绪</text>
+      <rect x="266" y="340" width="710" height="82" rx="10" fill="#eaf7ef" fill-opacity="0.85" stroke="#a8d6bb" stroke-dasharray="5 4"/>
+      <text x="110" y="376" fill="#24704e" text-anchor="middle" font-weight="700">计算与传输重叠</text>
+      <rect x="300" y="357" width="160" height="40" rx="7" fill="#dcecff" stroke="#9bbfe1"/><text x="380" y="383" fill="#215784" text-anchor="middle">计算 L1</text>
+      <path d="M635 384H890" stroke="#26856b" stroke-width="3" marker-end="url(#lw-kv-arrow)"/><text x="760" y="374" fill="#23694f" text-anchor="middle" font-weight="700">WRITE L0</text>
+      <path d="M380 452H635" stroke="#497297" stroke-width="2" marker-end="url(#lw-arrow)"/><text x="507" y="442" fill="#355471" text-anchor="middle">L1 KV 就绪</text>
+      <path d="M635 497H890" stroke="#26856b" stroke-width="3" marker-end="url(#lw-kv-arrow)"/><text x="760" y="487" fill="#23694f" text-anchor="middle" font-weight="700">WRITE L1</text>
+      <path d="M635 546H890" stroke="#497297" stroke-width="2" marker-end="url(#lw-arrow)"/><text x="760" y="536" fill="#355471" text-anchor="middle">所需 WRITE 完成 · DONE</text>
+      <path d="M890 586H635" stroke="#497297" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#lw-arrow)"/><text x="760" y="576" fill="#355471" text-anchor="middle">ACK</text>
+      <rect x="784" y="609" width="212" height="42" rx="8" fill="#dff2e7" stroke="#9ccbb1"/><text x="890" y="636" fill="#23694f" text-anchor="middle" font-weight="700">汇总完成，恢复解码</text>
+    </svg></div>
+    <figcaption class="tp-settings">绿色区域表示 L0 传输与 L1 计算可以重叠。D 在等待期间接收各层 KV，收齐请求所需的完成报告后恢复调度。图中以两层、一个发送来源示意。</figcaption>
+  </figure>
+  <div class="control-row"><button class="secondary" data-go="ascend">返回专题目录</button><button class="primary" data-go="practice">查看常见问题</button></div>
+</section>
+
+<section class="slide" id="practice" data-title="常见问题 QA" data-stage="常见问题" hidden>
+  <p class="eyebrow">QUESTIONS &amp; ANSWERS</p><h2>常见问题 QA</h2><p class="subtitle">先定位请求停在哪一步，再检查对应的状态、块表与数据。</p>
+  <div class="two-col qa-grid">
+    <article class="panel"><h3>D 已收到 KV，为什么还不出 token？</h3><p>检查本请求的传输任务是否全部完成、各 Worker 的完成报告是否收齐，以及 <code>finished_recving</code> 是否到达 Scheduler。请求解除 <code>WAITING_FOR_REMOTE_KVS</code> 后，还要满足 token 预算和 block 容量才能执行。</p><button class="secondary" data-go="completion">完成与恢复</button></article>
+    <article class="panel"><h3>P 请求结束了，为什么 blocks 不释放？</h3><p>P 会保留可能仍被远端读取的源块。检查完成通知或租约到期是否进入回收逻辑。若长请求卡住、插入短请求后才回收，重点检查空调度是否仍传递 connector output、调用完成与超时处理。</p><button class="code-button" data-code="free">源块释放</button></article>
+    <article class="panel"><h3>传输返回成功，为什么输出仍然异常？</h3><p>先对齐模型、输入 token IDs 和采样配置，再比较 P 已完成写入的有效 KV 与 D 首次消费前的对应内容。同时核对层、rank、block/slot 和位置；若数据一致，再定位状态恢复、模型计算或采样的首个差异。</p><button class="secondary" data-go="blocks">块与 token 的对应</button></article>
+    <article class="panel"><h3>冷请求正常，prefix 命中或 MTP 后才出错？</h3><p>核对前缀跳过量、SWA 后缀起点和 D 的完整块表。压缩缓存要区分原始 token 与物理 slot，确认字段是否已包含压缩比。Mamba 需对齐已接受 token 对应的正式状态槽；circular 还要检查有效行与当前位置。</p><button class="secondary" data-go="kv-blocks">按 spec 选块</button><button class="secondary" data-go="cp-boundaries">前缀与边界</button></article>
+    <article class="panel"><h3>KV 内存注册失败，先查哪里？</h3><p>区分传输后端初始化、设备/链路与内存范围错误。记录实际注册的起点、长度、所属分配和视图偏移，核对该后端的对齐要求及共享视图处理。直接移动起点却保留原长度，可能越过分配边界。</p><button class="secondary" data-go="kv-register">注册范围与描述符</button></article>
+    <article class="panel"><h3>P/D 的 block stride 不同，还能传吗？</h3><p>同一 spec 和逻辑内容下，若只有块间 padding 不同，可分别用 P/D 的 stride 定位，复制相同 payload。若块内 head/token 顺序或状态结构不同，还需要切片或转换；仅 shape 相同不足以判定可以直接复制。</p><button class="secondary" data-go="tp-heads">布局与块内地址</button></article>
+    <article class="panel"><h3>DCP 的 interleave=1 为什么不能直接整块拉取？</h3><p>C=2、K=4 时，P0 的块可包含 [t0,t2,t4,t6]，而连续目标块需要 [t0,t1,t2,t3]。该整块 Pull 路径要求 I 为 K 的正整数倍且能整除 B；去掉检查不会自动完成块内重排。</p><button class="secondary" data-go="cp-boundaries">查看 DCP 算例</button></article>
+    <article class="panel"><h3>长短请求混跑，短请求为何也等很久？</h3><p>先区分调度排队、传输线程排队与批量完成等待。<code>batch</code> 模式下，同批请求共用完成屏障，短请求可能被长请求拖住。此版本默认 <code>pull_transfer_mode="request"</code>，按请求独立跟踪完成；仍需检查链路与线程池拥塞。</p><button class="code-button" data-code="qa-pull-mode">request / batch 配置</button></article>
+    <article class="panel"><span class="label">硬件与链路 · HIXL 后端</span><h3>建链成功后，READ / WRITE 为什么仍超时？</h3><p>先确认实际使用 HIXL，收集两端同一时段的 plog 与 device 日志，从最早错误查起。出现 <code>error cqe</code>、RDMA 重传超次或链路闪断记录时，再查网络；只有 stream 同步超时，还要检查设备侧任务是否完成及软件版本。核对传输超时与底层重传等待窗口，区分它们和 P 的 KV 租约。</p><p class="tp-settings">按 HIXL 手册“数据传输超时”章节定位，附两端版本、设备映射和错误前后日志。</p><a href="https://gitcode.com/cann/hixl/wiki/HIXL常见问题定位手册.md" target="_blank" rel="noopener">HIXL 传输超时定位</a> · <a href="https://gitcode.com/cann/hixl" target="_blank" rel="noopener">代码仓库</a></article>
+    <article class="panel"><span class="label">硬件与链路 · 设备连通性</span><h3>ping 能通，但特定 NPU 仍传输失败？</h3><p>先把报错 rank 映射到物理 NPU / Die 和实际通信协议。A2/A3 可用 <code>hccn_tool</code> 查看设备链路状态及历史掉链记录，并核对两端协议、TLS 与设备地址；A5 按 UB、UBoE 或 Host RoCE 的对应章节检查。ping 通过后，还需对同一设备对做同协议的最小打流；若失败跟随固定设备或链路，再结合设备健康与错误计数定位。</p><p class="tp-settings">HIXL 使用指南提供分平台的连通性检查和打流方法。</p><a href="https://gitcode.com/cann/hixl/wiki/HIXL使用指南%28构建中%29.md" target="_blank" rel="noopener">HIXL 链路检查与打流</a></article>
+  </div>
+</section>
+
+<section class="slide" id="sources" data-title="版本与参考" data-stage="参考" hidden>
+  <p class="eyebrow">READING BASELINE</p><h2>源码版本与参考资料</h2><p class="subtitle">代码节选对应以下 commit；接口与配置按这些版本阅读。</p>
+  <div class="panel source-panel"><dl><dt>vLLM</dt><dd><a href="https://github.com/vllm-project/vllm/tree/8cbf54392096bb54c605d75e7ec1f6c3fc21d318" target="_blank" rel="noopener">8cbf54392096bb54c605d75e7ec1f6c3fc21d318</a></dd><dt>vLLM Ascend</dt><dd><a href="https://github.com/vllm-project/vllm-ascend/tree/14fee16806a87674424f821a252a14d80aceab52" target="_blank" rel="noopener">14fee16806a87674424f821a252a14d80aceab52</a></dd><dt>内容范围</dt><dd>基础：GQA · 1P1D · V2 Pull。进阶：Hybrid 多组、KV 注册、spec 地址计算、TP 不对等、DCP block 拉取与 Layerwise Push。</dd></dl></div>
+
+  <div class="reference-grid"><a href="https://github.com/pisceskkk/CP-Viz/tree/65221e9384cca8edbcfa6b8d4ee389f567c84b98" target="_blank" rel="noopener"><b>CP-Viz 参考教程</b><span>Virtual Block、交错 Slot Mapping 与 DCP 分组说明。</span></a><a href="https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/Design_Documents/disaggregated_prefill.html" target="_blank" rel="noopener"><b>官方 PD 设计文档</b><span>了解 Pull、Push 与传输接口的背景。</span></a></div>
+  <p class="source-credit">代码节选来自 vLLM / vLLM Ascend，遵循 Apache-2.0 许可。</p>
+  <button class="primary" data-go="journey">回到请求旅程</button>
+</section>
+</main>
+<footer class="deck-footer"><span id="page-label"></span><div class="footer-progress"><div id="page-progress"></div></div><span class="keyboard-tip">← → 切换页面</span><button id="page-prev" aria-label="上一页">上一页</button><span id="page-count"></span><button id="page-next" aria-label="下一页">下一页</button></footer>
+
+<dialog id="code-dialog" class="code-dialog" aria-labelledby="code-title"><div class="drawer-header"><div><p class="eyebrow">SOURCE INSPECTOR</p><h2 id="code-title"></h2></div><button id="code-close" class="quiet" aria-label="关闭代码">关闭 ×</button></div><p id="code-why"></p><div class="code-meta"><span id="code-path"></span><span id="code-revision"></span></div><div class="code-actions"><a id="code-link" target="_blank" rel="noopener">在 GitHub 查看完整源码</a><button id="code-copy" class="quiet">复制片段</button></div><div class="source-lines" id="code-lines"></div><p class="drawer-foot">按 Esc 关闭</p></dialog>
+<dialog id="toc-dialog" class="toc-dialog" aria-labelledby="toc-title"><div class="drawer-header"><h2 id="toc-title">课程目录</h2><button id="toc-close" class="quiet">关闭 ×</button></div><div id="toc-list"></div></dialog>
+<script src="sources.js"></script><script src="app.js"></script><script src="kv-transfer.js"></script><script src="tp-transfer.js"></script><script src="cp-transfer.js"></script>
+</body></html>

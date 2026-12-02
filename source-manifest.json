@@ -1,0 +1,186 @@
+{
+  "files": [
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/ops/triton/block_table/compute_slot_mappings.py",
+      "sha256": "95e846275c4327aa553a77119f426cc0ff4b66b5097180fd81964994616bae91",
+      "bytes": 5250
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py",
+      "sha256": "2e2e28794e3dcd5ef039a8a13dc4c3a53ddf67f5a3d9fa90d8d1160cb097dc8c",
+      "bytes": 14706
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/models/glm5next/cache_config.py",
+      "sha256": "4f419678983b3a467d754d5f58d3cc626c2663914ecf34c9783db80669889b50",
+      "bytes": 19770
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/models/glm5next/mtp.py",
+      "sha256": "4af06af6a85d68c78c557021ad7175caf9103db7aae763bc9b8f43629dbfecb8",
+      "bytes": 20030
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/patch/platform/patch_mamba_config.py",
+      "sha256": "65ab1b1d7f634c57060161b61f60b0c2e1675de586c305055e7979cf52671442",
+      "bytes": 8801
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/model_executor/layers/mamba/abstract.py",
+      "sha256": "8ad9c25a61c626f5fb47ee9ecf93c8a8274b10cc3aecf73bba772feb8d6f351a",
+      "bytes": 7398
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/v1/core/sched/scheduler.py",
+      "sha256": "8a16b4f3f01c341efb5944aaf35dc62a7d97eb7394fa81e28cb52ddb69ef548b",
+      "bytes": 195441
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py",
+      "sha256": "1ed5d01c7058c32b9ee220f62c501efb07f064269fc883b61ea8262da53cd5c1",
+      "bytes": 59610
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_scheduler.py",
+      "sha256": "6d36672b5486682aab6b6f367efc3ae568b89d654e585280f06d07f24c2ca9c4",
+      "bytes": 29426
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_scheduler.py",
+      "sha256": "2b6f484880354443835765e66f5a47be9bc990b6b5c2e91932924529521f2888",
+      "bytes": 33831
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py",
+      "sha256": "8d5f06d28469bd9937a94d595bcf0e918eb14ad526aa97cbf27d5a3747e89670",
+      "bytes": 82586
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/push_worker.py",
+      "sha256": "a5c5c7a6f415c30e7b674858507f246a129c718d3414620f70b4978cc8da56bc",
+      "bytes": 54750
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/v1/core/kv_cache_manager.py",
+      "sha256": "ff998bba692660098811f3ae9f84e0ee2233a67fe3822b6861e18e5f655edee3",
+      "bytes": 43738
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/v1/core/kv_cache_coordinator.py",
+      "sha256": "60a65ff574724eca2d8541be3251f74da7c83d6d168cf10991b3a47494abd973",
+      "bytes": 36401
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/v1/core/single_type_kv_cache_manager.py",
+      "sha256": "19d5a18dd317a20dfd27be33a8c506e479e2a14d5f9c08d6faacdf7cffe48ebb",
+      "bytes": 149314
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/v1/kv_cache_interface.py",
+      "sha256": "0d7133b3f4fd32f9cbfcf906f5a0e65f4e37ed55a1e4c7418b2a9e5274db8976",
+      "bytes": 36364
+    },
+    {
+      "repo": "vllm",
+      "commit": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "path": "vllm/distributed/kv_transfer/kv_connector/utils.py",
+      "sha256": "864f5671e92466b803b9b9537e6df05ac112217fd43791e63185ad27ba003737",
+      "bytes": 32731
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py",
+      "sha256": "a4e976147420a78992b8b00ad4507fbd8829ddd4a12e54b8850fd74cfb12fe8f",
+      "bytes": 38500
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/metadata.py",
+      "sha256": "420c9ae28c01d8981601b110b7d864d3e7bcc4052ee96143a1ffe58e09c89e9f",
+      "bytes": 10800
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/core/kv_cache_interface.py",
+      "sha256": "c634def125f21c6ba9bd4cd3a3e9329d6890718f568c0420828b3fd58427982a",
+      "bytes": 24661
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/core/single_type_kv_cache_manager.py",
+      "sha256": "22e5d91f07223bddba380ed78c8978c5fc534a7c254fe164894bf63e389702d8",
+      "bytes": 1408
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/models/glm5next/kv_cache.py",
+      "sha256": "20371f588fe4a6e982874887d509a5e99346284da7a7c0a38e2aafc3964da628",
+      "bytes": 11315
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/models/glm5next/model.py",
+      "sha256": "2dd8bac04fe10c4b34f47d0399411aaddb80fe337e8c0faddfb008f2246a900e",
+      "bytes": 50307
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/models/glm5next/kda.py",
+      "sha256": "bf4c90c5dcee231aa2296f7c269359b4770ba36bcd9032bb5e7529836dd0a24e",
+      "bytes": 44198
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/utils.py",
+      "sha256": "0ea757e788845a81aee7671aba2166e988c82dc75fc77672d7d66ec90c9b3b34",
+      "bytes": 16314
+    },
+    {
+      "repo": "vllm-ascend",
+      "commit": "14fee16806a87674424f821a252a14d80aceab52",
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/push_scheduler.py",
+      "sha256": "20a8d3e15e5ef0d7893ed238b58d3bf107e8b583a9a391518af1e62635bdd411",
+      "bytes": 14989
+    }
+  ]
+}

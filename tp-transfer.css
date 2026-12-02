@@ -1,0 +1,12 @@
+.tp-layouts p,.tp-settings{font-size:14px;line-height:1.7}.tp-settings{color:var(--muted)}
+.tp-byte-row{display:flex;gap:4px;margin:18px 0}.tp-byte{flex:1;padding:10px 2px;text-align:center;border:1px solid #d6e0ed;background:#f4f7fb;border-radius:5px;font-size:12px}.tp-byte small{display:block;margin-top:4px}
+.tp-byte.selected,.tp-head.selected,.tp-channel .selected{background:#dcecff;border-color:#8fb7e4;color:#164d89}
+.tp-controls{display:flex;gap:15px;flex-wrap:wrap}.tp-controls label{font-size:14px}.tp-example .panel-heading{gap:14px;flex-wrap:wrap}
+.tp-owners,.tp-state-diagram{margin:18px 0}.tp-route{display:flex;align-items:center;gap:24px;margin:14px 0;padding:12px 16px;border-radius:9px;background:#f5f8fc}.tp-route>div{flex:1;min-width:0}.tp-route b{font-size:13px}.tp-arrow{font-size:14px;color:#44698f;white-space:nowrap}
+.tp-heads{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.tp-head{padding:9px 14px;background:#edf0f4;color:#6f7c8b;border:1px solid #d2dce7;border-radius:6px;font-size:13px}
+.tp-formulas{display:grid;gap:8px;padding:16px 18px;background:#edf4fc;border-radius:10px;font-size:14px;line-height:1.7;overflow-wrap:anywhere;margin:12px 0}
+.tp-example table{width:100%;border-collapse:collapse;font-size:14px}.tp-example th,.tp-example td{padding:9px 12px;border-bottom:1px solid #dce6f1;text-align:left;line-height:1.65}.tp-example th{color:#536b85;font-weight:600}
+.tp-conv-pair{padding:14px 16px;background:#f5f8fc;border-radius:10px;margin:10px 0}.tp-conv-pair>small{font-size:12px;color:var(--muted)}.tp-conv-line{display:grid;grid-template-columns:35px repeat(3,minmax(0,1fr));gap:12px;align-items:center;margin-top:12px}.tp-conv-line>b,.tp-projection>b{font-size:12px}.tp-channel{display:flex;margin-top:5px;gap:2px}.tp-channel span{text-align:center;padding:8px 1px;background:#e7ebf0;border-radius:4px;font-size:12px}
+#mamba-addresses{max-height:360px;overflow:auto}#mamba-addresses thead{position:sticky;top:0;background:#fff}
+@media(max-width:650px){.tp-route{gap:10px;padding:12px 8px}.tp-head{padding:7px}.tp-arrow{font-size:11px}.tp-formulas{padding:12px;font-size:12px}.tp-example th,.tp-example td{padding:8px;font-size:12px}.tp-conv-pair{padding:12px 8px}.tp-conv-line{gap:6px;grid-template-columns:25px repeat(3,minmax(0,1fr))}.tp-channel span{font-size:10px}.tp-example table{min-width:550px}}
+@media print{#mamba-addresses{max-height:none;overflow:visible}}
